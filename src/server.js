@@ -12,6 +12,8 @@ import {
   EXCALIDRAW_ELEMENT_TYPES 
 } from './types.js';
 import { z } from 'zod';
+import fs from 'fs';
+import os from 'os';
 
 // Load environment variables
 dotenv.config();
@@ -25,7 +27,8 @@ const wss = new WebSocketServer({ server });
 
 // Middleware
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
 // Serve static files from the build directory
 const staticDir = path.join(__dirname, '../dist');
@@ -35,6 +38,31 @@ app.use(express.static(path.join(__dirname, '../dist/frontend')));
 
 // WebSocket connections
 const clients = new Set();
+
+// Export job management (async request + status + download)
+const exportJobs = new Map(); // id -> { status, params, path, error, createdAt }
+
+function enqueueExportJob(params) {
+  const id = generateId();
+  exportJobs.set(id, { status: 'queued', params, createdAt: Date.now() });
+  return id;
+}
+
+function getExportJob(id) {
+  return exportJobs.get(id);
+}
+
+function completeExportJob(id, { path, error }) {
+  const job = exportJobs.get(id);
+  if (!job) return;
+  if (error) {
+    job.status = 'error';
+    job.error = error;
+  } else {
+    job.status = 'done';
+    job.path = path;
+  }
+}
 
 // Broadcast to all connected clients
 function broadcast(message) {
@@ -73,6 +101,17 @@ wss.on('connection', (ws) => {
     logger.error('WebSocket error:', error);
     clients.delete(ws);
   });
+
+  // Re-broadcast queued export jobs to newly connected client
+  try {
+    exportJobs.forEach((job, id) => {
+      if (job?.status === 'queued') {
+        ws.send(JSON.stringify({ type: 'export_request', requestId: id, params: job.params }));
+      }
+    });
+  } catch (e) {
+    logger.warn('Failed to send queued export requests to new client:', e);
+  }
 });
 
 // Schema validation
@@ -452,6 +491,70 @@ app.get('/', (req, res) => {
   });
 });
 
+// Export API - async request + status + download; rendering is done by an active frontend client via WebSocket
+app.post('/api/export/request', (req, res) => {
+  try {
+    const params = req.body || {};
+    const requestId = enqueueExportJob(params);
+
+    // Broadcast export request to one or more clients
+    broadcast({ type: 'export_request', requestId, params });
+
+    const statusUrl = `/api/export/status/${requestId}`;
+    const downloadUrl = `/api/export/download/${requestId}`;
+    res.status(202).json({ requestId, statusUrl, downloadUrl });
+  } catch (error) {
+    logger.error('Export request error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+app.get('/api/export/status/:id', (req, res) => {
+  const job = getExportJob(req.params.id);
+  if (!job) return res.status(404).json({ success: false, error: 'Not found' });
+  const { status, path: filePath, error } = job;
+  res.json({ success: true, status, path: filePath, error });
+});
+
+app.get('/api/export/download/:id', (req, res) => {
+  const job = getExportJob(req.params.id);
+  if (!job) return res.status(404).send('Not found');
+  if (job.status !== 'done' || !job.path) return res.status(409).send('Not ready');
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Content-Disposition', `attachment; filename="${path.basename(job.path)}"`);
+  fs.createReadStream(job.path).pipe(res);
+});
+
+app.post('/api/export/result', (req, res) => {
+  try {
+    const { requestId, base64, error } = req.body || {};
+    const job = getExportJob(requestId);
+    if (!job) return res.status(404).json({ success: false, error: 'Request not found' });
+
+    if (error) {
+      completeExportJob(requestId, { error });
+      return res.json({ success: true });
+    }
+
+    if (!base64) return res.status(400).json({ success: false, error: 'Missing base64' });
+
+    const exportDir = process.env.EXPORT_DIR || path.join(__dirname, '../exports');
+    const dateDir = new Date().toISOString().slice(0,10).replace(/-/g,'');
+    const dir = path.join(exportDir, dateDir);
+    fs.mkdirSync(dir, { recursive: true });
+
+    const outName = job.params?.outName || `selection_${Date.now()}.png`;
+    const filePath = path.join(dir, outName);
+    fs.writeFileSync(filePath, Buffer.from(base64, 'base64'));
+
+    completeExportJob(requestId, { path: filePath });
+    res.json({ success: true, path: filePath });
+  } catch (e) {
+    logger.error('Export result error:', e);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 // Health check endpoint
 app.get('/health', (req, res) => {
   res.json({
@@ -486,7 +589,7 @@ app.use((err, req, res, next) => {
 });
 
 // Start server
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 5030;
 const HOST = process.env.HOST || 'localhost';
 
 server.listen(PORT, HOST, () => {

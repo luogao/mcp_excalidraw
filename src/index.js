@@ -20,6 +20,7 @@ import {
   EXCALIDRAW_ELEMENT_TYPES 
 } from './types.js';
 import fetch from 'node-fetch';
+import fs from 'fs';
 
 // Load environment variables
 dotenv.config();
@@ -185,6 +186,22 @@ const server = new Server(
   {
     capabilities: {
       tools: {
+        export_png: {
+          description: 'Export selection (by elementIds and/or frameNums) as PNG; returns data URL or file path',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              elementIds: { type: 'array', items: { type: 'string' } },
+              frameNums: { type: 'array', items: { type: 'number' } },
+              union: { type: 'boolean' },
+              padding: { type: 'number' },
+              scale: { type: 'number' },
+              background: { type: 'string' },
+              outPath: { type: 'string' },
+              inline: { type: 'boolean' }
+            }
+          }
+        },
         create_element: {
           description: 'Create a new Excalidraw element',
           inputSchema: {
@@ -747,6 +764,72 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
             type: 'text', 
             text: `${result.count} elements created successfully!\n\n${JSON.stringify(result, null, 2)}\n\n${result.syncedToCanvas ? '✅ All elements synced to canvas' : '⚠️  Canvas sync failed (elements still created locally)'}` 
           }]
+        };
+      }
+
+      case 'export_png': {
+        const params = z.object({
+          elementIds: z.array(z.string()).optional(),
+          frameNums: z.array(z.number()).optional(),
+          union: z.boolean().optional(),
+          padding: z.number().optional(),
+          scale: z.number().optional(),
+          background: z.string().optional(),
+          outPath: z.string().optional(),
+          inline: z.boolean().optional()
+        }).parse(args || {});
+
+        const body = {
+          elementIds: params.elementIds,
+          frameNums: params.frameNums,
+          union: params.union,
+          padding: params.padding,
+          scale: params.scale,
+          background: params.background,
+          outName: params.outPath ? undefined : `selection_${Date.now()}.png`
+        };
+
+        // 1) Start async export request
+        const startRes = await fetch(`${EXPRESS_SERVER_URL}/api/export/request`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        if (!startRes.ok) throw new Error(`Start export failed: ${startRes.status}`);
+        const { requestId, downloadUrl } = await startRes.json();
+
+        // 2) Poll status until done
+        let status = 'queued';
+        let pathStr = '';
+        for (let i = 0; i < 60; i++) { // up to ~60s with 1s interval
+          const st = await fetch(`${EXPRESS_SERVER_URL}/api/export/status/${requestId}`);
+          if (!st.ok) throw new Error(`Status check failed: ${st.status}`);
+          const sj = await st.json();
+          status = sj.status;
+          pathStr = sj.path || '';
+          if (status === 'done') break;
+          if (status === 'error') throw new Error(sj.error || 'export error');
+          await new Promise(r => setTimeout(r, 1000));
+        }
+        if (status !== 'done') throw new Error('export timeout');
+
+        // 3) If inline requested, fetch PNG and return as data URL; else save to disk
+        const bin = await fetch(`${EXPRESS_SERVER_URL}${downloadUrl}`);
+        if (!bin.ok) throw new Error(`Download failed: ${bin.status}`);
+        const arrayBuffer = await bin.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
+
+        if (params.inline) {
+          const base64 = buffer.toString('base64');
+          return {
+            content: [{ type: 'text', text: `data:image/png;base64,${base64}` }]
+          };
+        }
+
+        const outPath = params.outPath || `canvas_${Date.now()}.png`;
+        await fs.promises.writeFile(outPath, buffer);
+        return {
+          content: [{ type: 'text', text: `PNG saved to ${outPath}` }]
         };
       }
       
